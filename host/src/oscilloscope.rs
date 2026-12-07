@@ -109,7 +109,10 @@ impl Oscilloscope {
 
         let state = self.state.lock().await;
 
-        // See `set_vertical_scale` for why this is a clone of the handle.
+        // Clone the handle so `poll`'s futures own it rather than borrowing the
+        // guard (see `poll`). Clones of a `UsbTmcDevice` share the same device
+        // and serialise against each other, and the guard is still held, so the
+        // transaction is unchanged.
         let device = state.device.clone();
 
         device.write_str(":SINGle").await?;
@@ -276,37 +279,45 @@ impl Oscilloscope {
 
         let state = self.state.lock().await;
 
-        // Clone the handle so `poll`'s futures own it rather than borrowing the
-        // guard (see `poll`). Clones of a `UsbTmcDevice` share the same device
-        // and serialise against each other, and the guard is still held, so the
-        // transaction is unchanged.
-        let device = state.device.clone();
+        // The scope clamps a big step down without reporting an error, whether
+        // it's running or stopped: 10 V/div to 0.01 V/div gave 0.156 V/div, and
+        // 5 V/div gave 0.078 V/div, 1/64 of the scale it started from. It also
+        // reads back a new scale before it has finished applying it: after 10
+        // to 1 V/div read back as 1, asking for 0.1 still gave 0.156, 1/64 of
+        // 10. Sending the scale again once the scope has caught up lands it, so
+        // send and read back until it's the value we set, for long enough to
+        // cover the scope catching up. `poll`'s 0.2 s isn't.
+        const ATTEMPTS: u32 = 10;
+        const INTERVAL: Duration = Duration::from_millis(300);
 
-        // The scope takes a moment to apply the new scale, so read it back
-        // until it's the value we set. The scale is sent on every attempt, not
-        // just the first, because the scope clamps a big step down without
-        // reporting an error, whether it's running or stopped: going from
-        // 10 V/div to 0.01 V/div gave 0.156 V/div. Sent again, it steps down
-        // from the clamped scale and lands on the one we asked for.
-        poll(move || {
-            let device = device.clone();
-            async move {
-                device
-                    .write_str(format!(":CHANnel1:SCALe {}", scale).as_str())
-                    .await?;
-                let f: f64 = device.query_str(":CHANnel1:SCALe?").await?.trim().parse()?;
-
-                Ok(if f == scale {
-                    Ok(())
-                } else {
-                    Err(OscilloscopeError::Unknown(format!(
-                        "vertical scale is {}, expected {}",
-                        f, scale
-                    )))
-                })
+        let mut attempt = 1;
+        loop {
+            state
+                .device
+                .write_str(format!(":CHANnel1:SCALe {}", scale).as_str())
+                .await?;
+            let f: f64 = state
+                .device
+                .query_str(":CHANnel1:SCALe?")
+                .await?
+                .trim()
+                .parse()?;
+            if f == scale {
+                return Ok(());
             }
-        })
-        .await?
+
+            let message = format!("vertical scale is {}, expected {}", f, scale);
+            if attempt >= ATTEMPTS {
+                warn!("giving up after {} attempts: {}", ATTEMPTS, message);
+                return Err(OscilloscopeError::Unknown(message));
+            }
+            warn!(
+                "attempt {} of {} failed, retrying: {}",
+                attempt, ATTEMPTS, message
+            );
+            attempt += 1;
+            tokio::time::sleep(INTERVAL).await;
+        }
     }
 }
 
@@ -353,7 +364,7 @@ async fn get_item(
 ///
 /// The last retryable error is returned as `Ok(Err(e))` once the attempts run
 /// out, so the caller decides what running out means: `get_item` treats it as
-/// a clipped voltage, and `set_vertical_scale` as a failure.
+/// a clipped voltage.
 ///
 /// `f` is a plain closure returning an owned future rather than an async
 /// closure, whose futures borrow the closure. Callers hold the state's lock
