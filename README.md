@@ -12,7 +12,8 @@ I'm also documenting the process on YouTube [here](https://www.youtube.com/playl
   - Pfeiffer TC-600 turbomolecular pump controller
   - Pfeiffer TMH 071 P turbomolecular pump
 - [x] Build a controller for the vacuum equipment
-- [ ] Build a filament characterisation system
+- [x] Build a filament characterisation system
+- [ ] Build a filament mount that can withstand operating temperatures
 - [ ] Build an electron gun
 - [ ] Build electrostatic or electromagnetic lenses
 - [ ] Build an Everhart-Thornley detector
